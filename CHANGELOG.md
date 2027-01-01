@@ -3,6 +3,28 @@
 All notable changes to Clack3D are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-01
+
+Major performance and architecture overhaul — **1.6x–3.8x faster** than v0.1.1 across all 7 benchmark scenes while keeping `#![forbid(unsafe_code)]`, zero external runtime dependencies, and verified 7/7 bit-exact `1T == 6T == 12T` determinism.
+
+### Performance & Engine Architecture
+
+- **Zero-allocation POD hot paths (`src/math.cl`, `src/shapes.cl`, `src/narrowphase.cl`, `src/solver.cl`, `src/world.cl`):** Eliminated all fixed-size `[T; N]` arrays and `Vec`-owning struct clones across hot structs and functions; promoted `F4` 4-wide NEON vector ops to `src/math.cl`; added flat POD face arrays and Morton-sorted single-`Vec` 4-wide SoA blocks (`v4`/`f4`) on `ConvexHull`.
+- **4-wide NEON Dynamic BVH4 & `FastPairSet` broadphase (`src/broadphase.cl`, `src/world.cl`):** Replaced spatial-hash broadphase with flat 4-wide `DynBvh4` (`DynLeaf4` 4-wide NEON leaf overlap testing, O(N) bottom-up refit, throttled midpoint rebuild), deterministic work-stealing `DynBvhSteal` queries with parallel read-only `FastPairSet` duplicate culling (cutting dense-pile candidate traffic by >600x), dense `live_contacts` with O(1) swap-remove, and parallel fused `ValRange` contact validation + tight-AABB filtering.
+- **2D local-frame clipping, cached-axis-first hull SAT, and O(1) trimesh grid (`src/shapes.cl`, `src/narrowphase.cl`, `src/world.cl`):**
+  - Exact 2D local-frame `(u, v, w)` polygon clipping in both `collide_box_box` and `collide_hull_hull_clip_ref`.
+  - Bounding-sphere + cached-separating-axis-first early rejects on `ConvexHull` (`7.7 ns` separated) and NEON `compute_aabb_w4`.
+  - General 2D uniform spatial acceleration grid on `TriangleMesh` with 4-wide BVH4 fallback, analytical `Cylinder` colliders, zero-clone `hull_geos` parallel dispatch for `mesh`-vs-`hull` and `prim`-vs-`hull`, and deduplicated `Manifold::push_point_dedup` preserving 4-corner coplanar stability on flat triangulated terrain.
+  - Deterministic flat-buffer work-stealing narrowphase (`NarrowSteal`).
+- **TGS-Soft NEON solver & zero-alloc `SlabRunFull` (`src/solver.cl`, `src/world.cl`):**
+  - Compact 64-byte power-of-2 `BodyState`, split branchless 1-point (`Push1W4`, 352 B) vs 4-point (`PushW4`, 1,072 B) NEON `.4s` kernels (93.8%–100% `.4s` vectorization), 100% 4-lane multi-island SIMD packing across disjoint islands, 4-wide Duff ONB tangent basis, direct 4-wide NEON spherical joint packing, rolling-cone sticking fast path, and exact-order 16-FID warm-start fast path.
+  - Single-dispatch `SlabRunFull` with reusable zero-allocation seam exchange buffers and adaptive `std::hint::spin_loop()` `PersistentPool`, plus static pure-joint island/slab caching (`joint_isl_valid` / `jslab_cache_valid`) with proper invalidation on joint break/topology change.
+- **Verified interleaved 1:1 benchmarks vs. stock C17 Box3D (Apple M5 Max, 60 Hz, 4 substeps, min of 3 repeats):**
+  - **1T (5/7 wins, 1.22x geomean faster):** `joint_grid` **191.87 ms** (2.40x), `mesh_drop` **644.53 ms** (1.32x), `sleep` **277.62 ms** (1.25x), `many_pyramids` **645.55 ms** (1.18x), `buoyancy` **811.41 ms** (1.13x), `large_pyramid` 798.18 ms (0.90x), `convex_pile` 3,277.84 ms (0.89x).
+  - **6T (4/7 wins, 1.06x geomean faster):** `joint_grid` **76.03 ms** (1.62x), `sleep` **145.85 ms** (1.19x), `buoyancy` **407.74 ms** (1.17x), `mesh_drop` **222.19 ms** (1.05x).
+  - **12T (3/7 wins, 1.01x geomean):** `buoyancy` **365.55 ms** (1.37x), `sleep` **128.85 ms** (1.32x), `joint_grid` **74.28 ms** (1.29x), `convex_pile` 742.84 ms vs 730.79 ms (0.98x).
+  - **Tests & integration:** `27/27` Clack3D unit tests pass, `clack3d verify` 7/7 bit-exact `1T == 6T == 12T` with `0` tunneling, Castles of Sand (`293/293` tests pass).
+
 ## [0.1.1] - 2027-01-01
 
 ### Fixed

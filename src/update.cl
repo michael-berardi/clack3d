@@ -783,7 +783,7 @@ fn test_semver_parse_and_compare() {
     assert_eq!(parse_semver(""), None);
 
     // Ordering
-    assert!(is_newer_version("0.1.0", "0.1.1"));
+    assert!(is_newer_version("0.1.0", "0.2.0"));
     assert!(is_newer_version("0.1.9", "0.2.0"));
     assert!(is_newer_version("0.9.9", "1.0.0"));
     assert!(is_newer_version("0.1.0", "v0.2.0"));

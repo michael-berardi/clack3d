@@ -27,6 +27,23 @@ pub struct HullFace {
     pub verts: Vec<u32>,
 }
 
+/// Packed 4-wide NEON vertex block (48 bytes contiguous, 1 Vec length -> zero cross-vec bounds checks!).
+#[derive(Clone, Copy, Debug)]
+pub struct HullVerts4 {
+    pub x: F4,
+    pub y: F4,
+    pub z: F4,
+}
+
+/// Packed 4-wide NEON face block (64 bytes = 1 cache line, 1 Vec length -> zero cross-vec bounds checks!).
+#[derive(Clone, Copy, Debug)]
+pub struct HullFaces4 {
+    pub nx: F4,
+    pub ny: F4,
+    pub nz: F4,
+    pub d: F4,
+}
+
 #[derive(Clone, Debug)]
 pub struct ConvexHull {
     pub vertices: Vec<Vec3>,
@@ -35,6 +52,24 @@ pub struct ConvexHull {
     pub centroid: Vec3,
     pub local_aabb: Aabb,
     pub bounding_radius: f32,
+    pub bound_center: Vec3,
+    pub bound_radius: f32,
+    pub face_centers: Vec<Vec3>,
+    // Zero-allocation POD face & 4-wide SIMD vertex/face arrays (avoids HullFace Vec<u16> clone!)
+    pub face_normals: Vec<Vec3>,
+    pub face_ds: Vec<f32>,
+    pub face_v_start: Vec<u32>,
+    pub face_v_len: Vec<u8>,
+    pub face_v_idx: Vec<u16>,
+    pub vx4: Vec<F4>,
+    pub vy4: Vec<F4>,
+    pub vz4: Vec<F4>,
+    pub fnx4: Vec<F4>,
+    pub fny4: Vec<F4>,
+    pub fnz4: Vec<F4>,
+    pub fd4: Vec<F4>,
+    pub v4: Vec<HullVerts4>,
+    pub f4: Vec<HullFaces4>,
 }
 
 impl ConvexHull {
@@ -268,29 +303,273 @@ impl ConvexHull {
                 }
             }
         }
+        ConvexHull::from_parts(verts, faces, edge_dirs, centroid, aabb, max_r2.sqrt())
+    }
+
+    pub fn from_parts(
+        vertices: Vec<Vec3>,
+        mut faces: Vec<HullFace>,
+        edge_dirs: Vec<Vec3>,
+        centroid: Vec3,
+        local_aabb: Aabb,
+        bounding_radius: f32,
+    ) -> ConvexHull {
+        // Spatially sort faces by normal Morton code so adjacent faces pack into the same 4-wide cache line!
+        if faces.len() > 4 {
+            let nf0 = faces.len();
+            let mut order: Vec<(u32, usize)> = Vec::with_capacity(nf0);
+            for fi in 0..nf0 {
+                let n = faces[fi].normal;
+                let mc = morton3d((n.x + 1.0) * 0.5, (n.y + 1.0) * 0.5, (n.z + 1.0) * 0.5);
+                order.push((mc, fi));
+            }
+            order.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut sorted_faces: Vec<HullFace> = Vec::with_capacity(nf0);
+            for i in 0..nf0 {
+                sorted_faces.push(faces[order[i].1].clone());
+            }
+            faces = sorted_faces;
+        }
+        let nv = vertices.len();
+        let nb4 = (nv + 3) / 4;
+        let mut vx4 = Vec::with_capacity(nb4);
+        let mut vy4 = Vec::with_capacity(nb4);
+        let mut vz4 = Vec::with_capacity(nb4);
+        let mut v4: Vec<HullVerts4> = Vec::with_capacity(nb4);
+        if nv > 0 {
+            let v_pad = vertices[0];
+            let mut i: usize = 0;
+            while i < nv {
+                let v0 = vertices[i];
+                let v1 = if i + 1 < nv { vertices[i + 1] } else { v_pad };
+                let v2 = if i + 2 < nv { vertices[i + 2] } else { v_pad };
+                let v3 = if i + 3 < nv { vertices[i + 3] } else { v_pad };
+                let fx = F4::new(v0.x, v1.x, v2.x, v3.x);
+                let fy = F4::new(v0.y, v1.y, v2.y, v3.y);
+                let fz = F4::new(v0.z, v1.z, v2.z, v3.z);
+                vx4.push(fx);
+                vy4.push(fy);
+                vz4.push(fz);
+                v4.push(HullVerts4 { x: fx, y: fy, z: fz });
+                i += 4;
+            }
+        }
+        let nf = faces.len();
+        let mut face_normals = Vec::with_capacity(nf);
+        let mut face_ds = Vec::with_capacity(nf);
+        let mut face_v_start = Vec::with_capacity(nf);
+        let mut face_v_len = Vec::with_capacity(nf);
+        let mut face_v_idx: Vec<u16> = Vec::with_capacity(nf * 4);
+        for fi in 0..nf {
+            let f = &faces[fi];
+            face_normals.push(f.normal);
+            face_ds.push(f.d);
+            face_v_start.push(face_v_idx.len() as u32);
+            face_v_len.push(f.verts.len() as u8);
+            for k in 0..f.verts.len() {
+                face_v_idx.push(f.verts[k] as u16);
+            }
+        }
+        let fb4 = (nf + 3) / 4;
+        let mut fnx4 = Vec::with_capacity(fb4);
+        let mut fny4 = Vec::with_capacity(fb4);
+        let mut fnz4 = Vec::with_capacity(fb4);
+        let mut fd4 = Vec::with_capacity(fb4);
+        let mut f4: Vec<HullFaces4> = Vec::with_capacity(fb4);
+        if nf > 0 {
+            let n_pad = face_normals[0];
+            let d_pad = face_ds[0];
+            let mut i: usize = 0;
+            while i < nf {
+                let n0 = face_normals[i]; let d0 = face_ds[i];
+                let (n1, d1) = if i + 1 < nf { (face_normals[i + 1], face_ds[i + 1]) } else { (n_pad, d_pad) };
+                let (n2, d2) = if i + 2 < nf { (face_normals[i + 2], face_ds[i + 2]) } else { (n_pad, d_pad) };
+                let (n3, d3) = if i + 3 < nf { (face_normals[i + 3], face_ds[i + 3]) } else { (n_pad, d_pad) };
+                let nx = F4::new(n0.x, n1.x, n2.x, n3.x);
+                let ny = F4::new(n0.y, n1.y, n2.y, n3.y);
+                let nz = F4::new(n0.z, n1.z, n2.z, n3.z);
+                let fd = F4::new(d0, d1, d2, d3);
+                fnx4.push(nx);
+                fny4.push(ny);
+                fnz4.push(nz);
+                fd4.push(fd);
+                f4.push(HullFaces4 { nx, ny, nz, d: fd });
+                i += 4;
+            }
+        }
+        let bound_center = centroid;
+        let mut max_bc_r2: f32 = 0.0;
+        for i in 0..nv {
+            let r2 = vertices[i].sub(bound_center).length_sq();
+            if r2 > max_bc_r2 { max_bc_r2 = r2; }
+        }
+        let bound_radius = max_bc_r2.sqrt() * 1.0001;
+        let mut face_centers: Vec<Vec3> = Vec::with_capacity(nf);
+        for fi in 0..nf {
+            let vs = face_v_start[fi] as usize;
+            let vl = face_v_len[fi] as usize;
+            if vl > 0 {
+                let mut fsum = Vec3::ZERO;
+                for k in 0..vl {
+                    fsum = fsum.add(vertices[face_v_idx[vs + k] as usize]);
+                }
+                face_centers.push(fsum.mul(1.0 / (vl as f32)));
+            } else {
+                face_centers.push(bound_center);
+            }
+        }
         ConvexHull {
-            vertices: verts,
+            vertices,
             faces,
             edge_dirs,
             centroid,
-            local_aabb: aabb,
-            bounding_radius: max_r2.sqrt(),
+            local_aabb,
+            bounding_radius,
+            bound_center,
+            bound_radius,
+            face_centers,
+            face_normals, face_ds, face_v_start, face_v_len, face_v_idx,
+            vx4, vy4, vz4,
+            fnx4, fny4, fnz4, fd4,
+            v4, f4,
         }
     }
 
-    /// Extreme vertex along local direction `dir`.
-    pub fn support(&self, dir: Vec3) -> Vec3 {
-        let mut best = self.vertices[0];
-        let mut best_d = best.dot(dir);
-        for i in 1..self.vertices.len() {
-            let v = self.vertices[i];
-            let d = v.dot(dir);
-            if d > best_d {
-                best_d = d;
-                best = v;
-            }
+    /// 4-wide NEON SIMD exact world AABB over packed `v4` (`HullVerts4` SoA, zero cross-vec bounds checks!).
+    pub fn compute_aabb_w4(&self, xf: Transform) -> Aabb {
+        let n = self.v4.len();
+        if n == 0 {
+            return Aabb::from_center_half(xf.pos, Vec3::ZERO);
         }
-        best
+        let m = xf.rot.to_mat3();
+        let rx0 = F4::splat(m.c0.x); let rx1 = F4::splat(m.c1.x); let rx2 = F4::splat(m.c2.x);
+        let ry0 = F4::splat(m.c0.y); let ry1 = F4::splat(m.c1.y); let ry2 = F4::splat(m.c2.y);
+        let rz0 = F4::splat(m.c0.z); let rz1 = F4::splat(m.c1.z); let rz2 = F4::splat(m.c2.z);
+        let b0 = self.v4[0];
+        let mut min_x = b0.x.mul(rx0).add(b0.y.mul(rx1)).add(b0.z.mul(rx2));
+        let mut max_x = min_x;
+        let mut min_y = b0.x.mul(ry0).add(b0.y.mul(ry1)).add(b0.z.mul(ry2));
+        let mut max_y = min_y;
+        let mut min_z = b0.x.mul(rz0).add(b0.y.mul(rz1)).add(b0.z.mul(rz2));
+        let mut max_z = min_z;
+        let mut k: usize = 1;
+        while k < n {
+            let b = self.v4[k];
+            let wx = b.x.mul(rx0).add(b.y.mul(rx1)).add(b.z.mul(rx2));
+            let wy = b.x.mul(ry0).add(b.y.mul(ry1)).add(b.z.mul(ry2));
+            let wz = b.x.mul(rz0).add(b.y.mul(rz1)).add(b.z.mul(rz2));
+            min_x = min_x.min(wx); max_x = max_x.max(wx);
+            min_y = min_y.min(wy); max_y = max_y.max(wy);
+            min_z = min_z.min(wz); max_z = max_z.max(wz);
+            k += 1;
+        }
+        Aabb::new(
+            Vec3::new(xf.pos.x + min_x.hmin(), xf.pos.y + min_y.hmin(), xf.pos.z + min_z.hmin()),
+            Vec3::new(xf.pos.x + max_x.hmax(), xf.pos.y + max_y.hmax(), xf.pos.z + max_z.hmax()),
+        )
+    }
+
+    /// 4-wide NEON SIMD minimum vertex dot product along local direction (dx, dy, dz) — single-Vec `v4` zero-spill!
+    pub fn support_min_dot_w4(&self, dx: f32, dy: f32, dz: f32) -> f32 {
+        let n = self.v4.len();
+        if n == 0 { return 0.0; }
+        let vx = F4::splat(dx);
+        let vy = F4::splat(dy);
+        let vz = F4::splat(dz);
+        let b0 = self.v4[0];
+        let mut best = b0.x.mul(vx).add(b0.y.mul(vy)).add(b0.z.mul(vz));
+        let mut k: usize = 1;
+        while k < n {
+            let b = self.v4[k];
+            let d = b.x.mul(vx).add(b.y.mul(vy)).add(b.z.mul(vz));
+            best = best.min(d);
+            k += 1;
+        }
+        best.hmin()
+    }
+
+    /// 4-wide NEON SIMD maximum vertex dot product along local direction (dx, dy, dz) — single-Vec `v4` zero-spill!
+    pub fn support_max_dot_w4(&self, dx: f32, dy: f32, dz: f32) -> f32 {
+        let n = self.v4.len();
+        if n == 0 { return 0.0; }
+        let vx = F4::splat(dx);
+        let vy = F4::splat(dy);
+        let vz = F4::splat(dz);
+        let b0 = self.v4[0];
+        let mut best = b0.x.mul(vx).add(b0.y.mul(vy)).add(b0.z.mul(vz));
+        let mut k: usize = 1;
+        while k < n {
+            let b = self.v4[k];
+            let d = b.x.mul(vx).add(b.y.mul(vy)).add(b.z.mul(vz));
+            best = best.max(d);
+            k += 1;
+        }
+        best.hmax()
+    }
+
+    /// 4-wide NEON SIMD scan for the face whose normal is most aligned with local direction (dx, dy, dz).
+    /// Clean single loop over 64-byte `f4` cache lines -> zero bounds checks, zero register spills!
+    pub fn best_face_along_w4(&self, dx: f32, dy: f32, dz: f32) -> usize {
+        let nf = self.face_normals.len();
+        let nb = self.f4.len();
+        if nb == 0 { return 0; }
+        let vx = F4::splat(dx);
+        let vy = F4::splat(dy);
+        let vz = F4::splat(dz);
+        let mut best_m: f32 = -1.0e30;
+        let mut best_k: usize = 0;
+        let mut best_d4 = F4::splat(-1.0e30);
+        let mut k: usize = 0;
+        while k < nb {
+            let f = self.f4[k];
+            let d = f.nx.mul(vx).add(f.ny.mul(vy)).add(f.nz.mul(vz));
+            let m = d.hmax();
+            if m > best_m {
+                best_m = m;
+                best_k = k;
+                best_d4 = d;
+            }
+            k += 1;
+        }
+        let base = best_k * 4;
+        let mut best_fi = base;
+        let mut best_v = best_d4.a;
+        if best_d4.b > best_v && base + 1 < nf { best_v = best_d4.b; best_fi = base + 1; }
+        if best_d4.c > best_v && base + 2 < nf { best_v = best_d4.c; best_fi = base + 2; }
+        if best_d4.d > best_v && base + 3 < nf { best_fi = base + 3; }
+        best_fi
+    }
+
+    /// Extreme vertex along local direction `dir` (4-wide NEON over `v4`, zero bounds checks!).
+    pub fn support(&self, dir: Vec3) -> Vec3 {
+        let nv = self.vertices.len();
+        let n = self.v4.len();
+        if nv == 0 || n == 0 { return self.centroid; }
+        let vx = F4::splat(dir.x);
+        let vy = F4::splat(dir.y);
+        let vz = F4::splat(dir.z);
+        let mut best_m: f32 = -1.0e30;
+        let mut best_k: usize = 0;
+        let mut best_d4 = F4::splat(-1.0e30);
+        let mut k: usize = 0;
+        while k < n {
+            let b = self.v4[k];
+            let d = b.x.mul(vx).add(b.y.mul(vy)).add(b.z.mul(vz));
+            let m = d.hmax();
+            if m > best_m {
+                best_m = m;
+                best_k = k;
+                best_d4 = d;
+            }
+            k += 1;
+        }
+        let base = best_k * 4;
+        let mut best_vi = base;
+        let mut best_v = best_d4.a;
+        if best_d4.b > best_v && base + 1 < nv { best_v = best_d4.b; best_vi = base + 1; }
+        if best_d4.c > best_v && base + 2 < nv { best_v = best_d4.c; best_vi = base + 2; }
+        if best_d4.d > best_v && base + 3 < nv { best_vi = base + 3; }
+        self.vertices[best_vi]
     }
 
     /// Exact polyhedral mass & inertia via tetrahedral decomposition around centroid.
@@ -372,6 +651,80 @@ pub const EDGE_INTERNAL_0: u8 = 1;
 pub const EDGE_INTERNAL_1: u8 = 2;
 pub const EDGE_INTERNAL_2: u8 = 4;
 
+/// Monotonic cell coordinate mapping for 2D TriangleMesh spatial grid (immune to float overflow/NaN).
+pub fn trimesh_grid_cell(x: f32, min_c: f32, inv_d: f32, n: usize) -> usize {
+    let f = ((x - min_c) * inv_d).floor();
+    if !(f > 0.0) {
+        0
+    } else if f >= (n as f32) {
+        n - 1
+    } else {
+        f as usize
+    }
+}
+
+/// Exact half-open upper cell index for a triangle AABB max coordinate (prevents boundary-aligned triangles spilling 4x).
+pub fn trimesh_grid_cell_tri_max(x: f32, min_c: f32, inv_d: f32, n: usize, u0: usize) -> usize {
+    let f = ((x - min_c) * inv_d - 1.0e-5).ceil() - 1.0;
+    let c = if !(f > 0.0) {
+        0
+    } else if f >= (n as f32) {
+        n - 1
+    } else {
+        f as usize
+    };
+    if c < u0 { u0 } else { c }
+}
+
+/// Conservative query lower cell index (guarantees qlo <= tri_u1 whenever qmin <= pmax).
+pub fn trimesh_grid_cell_qlo(x: f32, min_c: f32, inv_d: f32, n: usize) -> usize {
+    let f = ((x - min_c) * inv_d - 1.0e-4).floor();
+    if !(f > 0.0) {
+        0
+    } else if f >= (n as f32) {
+        n - 1
+    } else {
+        f as usize
+    }
+}
+
+/// Conservative query upper cell index (guarantees qhi >= tri_u0 whenever qmax >= pmin).
+pub fn trimesh_grid_cell_qhi(x: f32, min_c: f32, inv_d: f32, n: usize) -> usize {
+    let f = ((x - min_c) * inv_d + 1.0e-4).floor();
+    if !(f > 0.0) {
+        0
+    } else if f >= (n as f32) {
+        n - 1
+    } else {
+        f as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PackedTri {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub c: Vec3,
+    pub normal: Vec3,
+    pub tri_d: f32,
+    pub min_x: f32, pub max_x: f32,
+    pub min_y: f32, pub max_y: f32,
+    pub min_z: f32, pub max_z: f32,
+    pub tri_idx: u32,
+    pub edge_flags: u8,
+    pub grid_u0: u16,
+    pub grid_v0: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bvh4Node {
+    pub min_x: F4, pub max_x: F4,
+    pub min_y: F4, pub max_y: F4,
+    pub min_z: F4, pub max_z: F4,
+    pub c0: i32, pub c1: i32, pub c2: i32, pub c3: i32,
+    pub n0: u32, pub n1: u32, pub n2: u32, pub n3: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct TriangleMesh {
     pub vertices: Vec<Vec3>,
@@ -380,7 +733,22 @@ pub struct TriangleMesh {
     pub edge_flags: Vec<u8>,
     pub nodes: Vec<MeshBvhNode>,
     pub tri_order: Vec<u32>,
+    pub packed_tris: Vec<PackedTri>,
+    pub bvh4: Vec<Bvh4Node>,
     pub local_aabb: Aabb,
+    pub grid_axis_u: u8,
+    pub grid_axis_v: u8,
+    pub grid_nu: usize,
+    pub grid_nv: usize,
+    pub grid_min_u: f32,
+    pub grid_min_v: f32,
+    pub grid_inv_du: f32,
+    pub grid_inv_dv: f32,
+    pub grid_cell_start: Vec<u32>,
+    pub grid_cell_count: Vec<u16>,
+    pub grid_cell_min_w: Vec<f32>,
+    pub grid_cell_max_w: Vec<f32>,
+    pub grid_tri_idxs: Vec<u32>,
 }
 
 impl TriangleMesh {
@@ -450,6 +818,163 @@ impl TriangleMesh {
             TriangleMesh::subdivide(&mut nodes, &mut tri_order, &tri_aabbs, &tri_centers, 0);
         }
 
+        let mut packed_tris: Vec<PackedTri> = Vec::with_capacity(tri_count);
+        for oi in 0..tri_order.len() {
+            let ti = tri_order[oi] as usize;
+            let a = vertices[indices[ti * 3] as usize];
+            let b = vertices[indices[ti * 3 + 1] as usize];
+            let c = vertices[indices[ti * 3 + 2] as usize];
+            let bb = tri_aabbs[ti];
+            let tn = normals[ti];
+            let tri_d = a.dot(tn);
+            packed_tris.push(PackedTri {
+                a, b, c,
+                normal: tn,
+                tri_d,
+                min_x: bb.min.x, max_x: bb.max.x,
+                min_y: bb.min.y, max_y: bb.max.y,
+                min_z: bb.min.z, max_z: bb.max.z,
+                tri_idx: ti as u32,
+                edge_flags: edge_flags[ti],
+                grid_u0: 0,
+                grid_v0: 0,
+            });
+        }
+        let mut bvh4: Vec<Bvh4Node> = Vec::new();
+        if !nodes.is_empty() {
+            TriangleMesh::build_bvh4(&nodes, 0, &mut bvh4);
+        }
+
+        // Build general 2D spatial acceleration grid on the 2 largest-extent axes of local_aabb.
+        let mut grid_axis_u: u8 = 0;
+        let mut grid_axis_v: u8 = 2;
+        let mut grid_nu: usize = 0;
+        let mut grid_nv: usize = 0;
+        let mut grid_min_u: f32 = 0.0;
+        let mut grid_min_v: f32 = 0.0;
+        let mut grid_inv_du: f32 = 0.0;
+        let mut grid_inv_dv: f32 = 0.0;
+        let mut grid_cell_start: Vec<u32> = Vec::new();
+        let mut grid_cell_count: Vec<u16> = Vec::new();
+        let mut grid_cell_min_w: Vec<f32> = Vec::new();
+        let mut grid_cell_max_w: Vec<f32> = Vec::new();
+        let mut grid_tri_idxs: Vec<u32> = Vec::new();
+
+        if tri_count >= 128 {
+            let ext = local_aabb.extents();
+            let (au, av): (u8, u8) = if ext.x <= ext.y && ext.x <= ext.z {
+                (1, 2)
+            } else if ext.y <= ext.x && ext.y <= ext.z {
+                (0, 2)
+            } else {
+                (0, 1)
+            };
+            let ext_u = ext.comp(au as usize);
+            let ext_v = ext.comp(av as usize);
+            if ext_u > 1.0e-4 && ext_v > 1.0e-4 {
+                let target_cells = (tri_count as f32) * 0.5;
+                let ratio = ext_u / ext_v;
+                let nu_f = ((target_cells * ratio).sqrt() + 0.5).floor();
+                let nv_f = ((target_cells / ratio).sqrt() + 0.5).floor();
+                let nu = if nu_f < 8.0 { 8 } else if nu_f > 128.0 { 128 } else { nu_f as usize };
+                let nv = if nv_f < 8.0 { 8 } else if nv_f > 128.0 { 128 } else { nv_f as usize };
+                let min_u = local_aabb.min.comp(au as usize);
+                let min_v = local_aabb.min.comp(av as usize);
+                let inv_du = (nu as f32) / ext_u;
+                let inv_dv = (nv as f32) / ext_v;
+
+                let num_cells = nu * nv;
+                let mut counts: Vec<u32> = vec![0; num_cells];
+                let mut cell_min_w: Vec<f32> = vec![1.0e30; num_cells];
+                let mut cell_max_w: Vec<f32> = vec![-1.0e30; num_cells];
+                let au_i = au as usize;
+                let av_i = av as usize;
+                let aw_i = 3 - au_i - av_i;
+                let mut total_refs: usize = 0;
+                let mut overflow = false;
+
+                // Pass 1: compute packed_tris grid_u0/grid_v0, per-cell 3rd-axis bounds, and triangle counts.
+                for oi in 0..packed_tris.len() {
+                    let pt = packed_tris[oi];
+                    let (pmin_u, pmax_u) = if au_i == 0 { (pt.min_x, pt.max_x) } else if au_i == 1 { (pt.min_y, pt.max_y) } else { (pt.min_z, pt.max_z) };
+                    let (pmin_v, pmax_v) = if av_i == 0 { (pt.min_x, pt.max_x) } else if av_i == 1 { (pt.min_y, pt.max_y) } else { (pt.min_z, pt.max_z) };
+                    let (pmin_w, pmax_w) = if aw_i == 0 { (pt.min_x, pt.max_x) } else if aw_i == 1 { (pt.min_y, pt.max_y) } else { (pt.min_z, pt.max_z) };
+                    let u0 = trimesh_grid_cell(pmin_u, min_u, inv_du, nu);
+                    let u1 = trimesh_grid_cell_tri_max(pmax_u, min_u, inv_du, nu, u0);
+                    let v0 = trimesh_grid_cell(pmin_v, min_v, inv_dv, nv);
+                    let v1 = trimesh_grid_cell_tri_max(pmax_v, min_v, inv_dv, nv, v0);
+                    packed_tris[oi].grid_u0 = u0 as u16;
+                    packed_tris[oi].grid_v0 = v0 as u16;
+                    let mut gv = v0;
+                    while gv <= v1 {
+                        let row = gv * nu;
+                        let mut gu = u0;
+                        while gu <= u1 {
+                            let cidx = row + gu;
+                            let nc = counts[cidx] + 1;
+                            counts[cidx] = nc;
+                            if pmin_w < cell_min_w[cidx] { cell_min_w[cidx] = pmin_w; }
+                            if pmax_w > cell_max_w[cidx] { cell_max_w[cidx] = pmax_w; }
+                            if nc > 65535 { overflow = true; }
+                            total_refs += 1;
+                            gu += 1;
+                        }
+                        gv += 1;
+                    }
+                }
+
+                if !overflow && total_refs <= 4_000_000 {
+                    grid_axis_u = au;
+                    grid_axis_v = av;
+                    grid_nu = nu;
+                    grid_nv = nv;
+                    grid_min_u = min_u;
+                    grid_min_v = min_v;
+                    grid_inv_du = inv_du;
+                    grid_inv_dv = inv_dv;
+
+                    grid_cell_min_w = cell_min_w;
+                    grid_cell_max_w = cell_max_w;
+                    grid_cell_start = Vec::with_capacity(num_cells);
+                    grid_cell_count = Vec::with_capacity(num_cells);
+                    let mut cursor: Vec<u32> = Vec::with_capacity(num_cells);
+                    let mut acc: u32 = 0;
+                    for ci in 0..num_cells {
+                        grid_cell_start.push(acc);
+                        cursor.push(acc);
+                        let cnt = counts[ci];
+                        grid_cell_count.push(cnt as u16);
+                        acc += cnt;
+                    }
+
+                    // Pass 2: scatter packed_tris indices into grid_tri_idxs.
+                    grid_tri_idxs = vec![0; total_refs];
+                    for oi in 0..packed_tris.len() {
+                        let pt = packed_tris[oi];
+                        let pmax_u = if au_i == 0 { pt.max_x } else if au_i == 1 { pt.max_y } else { pt.max_z };
+                        let pmax_v = if av_i == 0 { pt.max_x } else if av_i == 1 { pt.max_y } else { pt.max_z };
+                        let u0 = pt.grid_u0 as usize;
+                        let u1 = trimesh_grid_cell_tri_max(pmax_u, min_u, inv_du, nu, u0);
+                        let v0 = pt.grid_v0 as usize;
+                        let v1 = trimesh_grid_cell_tri_max(pmax_v, min_v, inv_dv, nv, v0);
+                        let mut gv = v0;
+                        while gv <= v1 {
+                            let row = gv * nu;
+                            let mut gu = u0;
+                            while gu <= u1 {
+                                let cidx = row + gu;
+                                let dst = cursor[cidx] as usize;
+                                grid_tri_idxs[dst] = oi as u32;
+                                cursor[cidx] = (dst + 1) as u32;
+                                gu += 1;
+                            }
+                            gv += 1;
+                        }
+                    }
+                }
+            }
+        }
+
         TriangleMesh {
             vertices,
             indices,
@@ -457,8 +982,88 @@ impl TriangleMesh {
             edge_flags,
             nodes,
             tri_order,
+            packed_tris,
+            bvh4,
             local_aabb,
+            grid_axis_u,
+            grid_axis_v,
+            grid_nu,
+            grid_nv,
+            grid_min_u,
+            grid_min_v,
+            grid_inv_du,
+            grid_inv_dv,
+            grid_cell_start,
+            grid_cell_count,
+            grid_cell_min_w,
+            grid_cell_max_w,
+            grid_tri_idxs,
         }
+    }
+
+    fn build_bvh4(bin: &Vec<MeshBvhNode>, bin_idx: usize, out: &mut Vec<Bvh4Node>) -> i32 {
+        let my_idx = out.len();
+        out.push(Bvh4Node {
+            min_x: F4::splat(1.0e30), max_x: F4::splat(-1.0e30),
+            min_y: F4::splat(1.0e30), max_y: F4::splat(-1.0e30),
+            min_z: F4::splat(1.0e30), max_z: F4::splat(-1.0e30),
+            c0: -1, c1: -1, c2: -1, c3: -1,
+            n0: 0, n1: 0, n2: 0, n3: 0,
+        });
+        let n = bin[bin_idx];
+        let mut cands: [usize; 4] = [0; 4];
+        let mut cn: usize = 0;
+        if n.count > 0 {
+            cands[0] = bin_idx;
+            cn = 1;
+        } else {
+            let l = n.first as usize;
+            let r = l + 1;
+            let nl = bin[l];
+            if nl.count == 0 {
+                cands[cn] = nl.first as usize; cn += 1;
+                cands[cn] = (nl.first as usize) + 1; cn += 1;
+            } else {
+                cands[cn] = l; cn += 1;
+            }
+            let nr = bin[r];
+            if nr.count == 0 {
+                cands[cn] = nr.first as usize; cn += 1;
+                cands[cn] = (nr.first as usize) + 1; cn += 1;
+            } else {
+                cands[cn] = r; cn += 1;
+            }
+        }
+        let mut min_x = [1.0e30_f32; 4]; let mut max_x = [-1.0e30_f32; 4];
+        let mut min_y = [1.0e30_f32; 4]; let mut max_y = [-1.0e30_f32; 4];
+        let mut min_z = [1.0e30_f32; 4]; let mut max_z = [-1.0e30_f32; 4];
+        let mut child = [-1_i32; 4];
+        let mut count = [0_u32; 4];
+        for k in 0..cn {
+            let ci = cands[k];
+            let cn_node = bin[ci];
+            min_x[k] = cn_node.aabb.min.x; max_x[k] = cn_node.aabb.max.x;
+            min_y[k] = cn_node.aabb.min.y; max_y[k] = cn_node.aabb.max.y;
+            min_z[k] = cn_node.aabb.min.z; max_z[k] = cn_node.aabb.max.z;
+            if cn_node.count > 0 {
+                child[k] = cn_node.first as i32;
+                count[k] = cn_node.count;
+            } else {
+                child[k] = TriangleMesh::build_bvh4(bin, ci, out);
+                count[k] = 0;
+            }
+        }
+        out[my_idx] = Bvh4Node {
+            min_x: F4::new(min_x[0], min_x[1], min_x[2], min_x[3]),
+            max_x: F4::new(max_x[0], max_x[1], max_x[2], max_x[3]),
+            min_y: F4::new(min_y[0], min_y[1], min_y[2], min_y[3]),
+            max_y: F4::new(max_y[0], max_y[1], max_y[2], max_y[3]),
+            min_z: F4::new(min_z[0], min_z[1], min_z[2], min_z[3]),
+            max_z: F4::new(max_z[0], max_z[1], max_z[2], max_z[3]),
+            c0: child[0], c1: child[1], c2: child[2], c3: child[3],
+            n0: count[0], n1: count[1], n2: count[2], n3: count[3],
+        };
+        my_idx as i32
     }
 
     fn subdivide(
@@ -753,14 +1358,7 @@ impl ShapeGeometry {
                 Aabb::from_center_half(xf.pos, e)
             }
             ShapeGeometry::ConvexHull(hull) => {
-                let lc = hull.local_aabb.center();
-                let lh = hull.local_aabb.max.sub(hull.local_aabb.min).mul(0.5);
-                let m = xf.rot.to_mat3();
-                let wc = xf.pos.add(m.mul_vec(lc));
-                let ex = m.c0.x.abs() * lh.x + m.c1.x.abs() * lh.y + m.c2.x.abs() * lh.z;
-                let ey = m.c0.y.abs() * lh.x + m.c1.y.abs() * lh.y + m.c2.y.abs() * lh.z;
-                let ez = m.c0.z.abs() * lh.x + m.c1.z.abs() * lh.y + m.c2.z.abs() * lh.z;
-                Aabb::from_center_half(wc, Vec3::new(ex, ey, ez))
+                hull.compute_aabb_w4(xf)
             }
             ShapeGeometry::TriangleMesh(mesh) => {
                 let b = mesh.local_aabb;

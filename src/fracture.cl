@@ -390,14 +390,7 @@ impl ConvexPoly {
             faces.push(HullFace { normal: n, d, verts: fv });
         }
 
-        let hull = ConvexHull {
-            vertices: verts,
-            faces,
-            edge_dirs,
-            centroid,
-            local_aabb: aabb,
-            bounding_radius: max_r2.sqrt(),
-        };
+        let hull = ConvexHull::from_parts(verts, faces, edge_dirs, centroid, aabb, max_r2.sqrt());
         Some((hull, com, volume))
     }
 }

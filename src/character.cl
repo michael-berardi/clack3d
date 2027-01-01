@@ -664,7 +664,7 @@ impl CharacterController {
                                     body: ch.body,
                                     shape: ch.shape,
                                     fraction: ch.fraction,
-                                    point: m.points[0].point,
+                                    point: m.p0.point,
                                     normal: n,
                                 });
                             }
@@ -833,9 +833,10 @@ fn deepest_manifold_point(m: &crate::narrowphase::Manifold) -> (f32, Vec3) {
     let mut best_sep: f32 = 1.0e30;
     let mut best_pt = Vec3::ZERO;
     for i in 0..m.count {
-        if m.points[i].separation < best_sep {
-            best_sep = m.points[i].separation;
-            best_pt = m.points[i].point;
+        let mp = m.pt(i);
+        if mp.separation < best_sep {
+            best_sep = mp.separation;
+            best_pt = mp.point;
         }
     }
     (best_sep, best_pt)

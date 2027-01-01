@@ -766,6 +766,67 @@ pub fn closest_points_segments(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (Vec3,
     (p0.add(d1.mul(s)), q0.add(d2.mul(t)), s, t)
 }
 
+
+/// 4-wide SIMD float vector (auto-vectorized to ARM64 NEON .4s / x86 SSE/AVX).
+#[derive(Clone, Copy, Debug)]
+pub struct F4 {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+}
+
+impl F4 {
+    pub const ZERO: F4 = F4 { a: 0.0, b: 0.0, c: 0.0, d: 0.0 };
+    pub fn splat(v: f32) -> F4 { F4 { a: v, b: v, c: v, d: v } }
+    pub fn new(a: f32, b: f32, c: f32, d: f32) -> F4 { F4 { a, b, c, d } }
+    pub fn add(self, o: F4) -> F4 { F4 { a: self.a + o.a, b: self.b + o.b, c: self.c + o.c, d: self.d + o.d } }
+    pub fn sub(self, o: F4) -> F4 { F4 { a: self.a - o.a, b: self.b - o.b, c: self.c - o.c, d: self.d - o.d } }
+    pub fn mul(self, o: F4) -> F4 { F4 { a: self.a * o.a, b: self.b * o.b, c: self.c * o.c, d: self.d * o.d } }
+    pub fn min(self, o: F4) -> F4 {
+        F4 {
+            a: if self.a < o.a { self.a } else { o.a },
+            b: if self.b < o.b { self.b } else { o.b },
+            c: if self.c < o.c { self.c } else { o.c },
+            d: if self.d < o.d { self.d } else { o.d },
+        }
+    }
+    pub fn max(self, o: F4) -> F4 {
+        F4 {
+            a: if self.a > o.a { self.a } else { o.a },
+            b: if self.b > o.b { self.b } else { o.b },
+            c: if self.c > o.c { self.c } else { o.c },
+            d: if self.d > o.d { self.d } else { o.d },
+        }
+    }
+    pub fn hmin(self) -> f32 {
+        let ab = if self.a < self.b { self.a } else { self.b };
+        let cd = if self.c < self.d { self.c } else { self.d };
+        if ab < cd { ab } else { cd }
+    }
+    pub fn hmax(self) -> f32 {
+        let ab = if self.a > self.b { self.a } else { self.b };
+        let cd = if self.c > self.d { self.c } else { self.d };
+        if ab > cd { ab } else { cd }
+    }
+    pub fn max0(self) -> F4 {
+        F4 {
+            a: if self.a > 0.0 { self.a } else { 0.0 },
+            b: if self.b > 0.0 { self.b } else { 0.0 },
+            c: if self.c > 0.0 { self.c } else { 0.0 },
+            d: if self.d > 0.0 { self.d } else { 0.0 },
+        }
+    }
+    pub fn clamp_sym(self, lim: F4) -> F4 {
+        F4 {
+            a: if self.a > lim.a { lim.a } else if self.a < -lim.a { -lim.a } else { self.a },
+            b: if self.b > lim.b { lim.b } else if self.b < -lim.b { -lim.b } else { self.b },
+            c: if self.c > lim.c { lim.c } else if self.c < -lim.c { -lim.c } else { self.c },
+            d: if self.d > lim.d { lim.d } else if self.d < -lim.d { -lim.d } else { self.d },
+        }
+    }
+}
+
 #[test]
 fn test_math_quat_and_morton() {
     let q = Quat::from_axis_angle(Vec3::Y, PI * 0.5);
