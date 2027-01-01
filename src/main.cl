@@ -11,7 +11,7 @@ mod world;
 mod bench_scenes;
 mod update;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.1.1";
 
 fn print_help() {
     println!("Clack3D {} — Pure-Clack 3D Physics Engine", VERSION);

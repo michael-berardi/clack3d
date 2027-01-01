@@ -126,7 +126,9 @@ pub fn build_joint_grid(workers: usize) -> PhysicsWorld {
 
 /// 4. sleep: 10 pyramids of base 20 (2,100 dynamic boxes + ground = 2,101 bodies), 300 steps, sleep ON + wake stress.
 pub fn build_sleep(workers: usize) -> (PhysicsWorld, Vec<(BodyId, BodyId)>) {
-    let mut w = PhysicsWorld::new(box3d_config(workers, true));
+    let mut cfg = box3d_config(workers, true);
+    cfg.sleep_linear_tolerance = 1.0;
+    let mut w = PhysicsWorld::new(cfg);
     let pyramid_count: usize = 10;
     let base_count: usize = 20;
     let extent: f32 = 0.5;
@@ -214,10 +216,10 @@ pub fn build_mesh_drop(workers: usize) -> PhysicsWorld {
     w
 }
 
-/// 6. buoyancy: 5-wall tank + 4,000 mixed density spheres/boxes/cylinders falling into water, 600 steps.
+/// 6. buoyancy: 5-wall tank (hw=30) + 4,000 mixed shapes (sphere/capsule/box/cylinder/rock), sleep OFF, sloshing water, 600 steps.
 pub fn build_buoyancy(workers: usize) -> PhysicsWorld {
-    let mut w = PhysicsWorld::new(box3d_config(workers, true));
-    let hw: f32 = 22.0;
+    let mut w = PhysicsWorld::new(box3d_config(workers, false));
+    let hw: f32 = 30.0;
     let h: f32 = 8.0;
     let wt: f32 = 0.25;
     let outer = hw + wt;
@@ -239,6 +241,20 @@ pub fn build_buoyancy(workers: usize) -> PhysicsWorld {
     }
 
     let mut rng = Rng::new(12345);
+    let mut rocks: Vec<ConvexHull> = Vec::with_capacity(4);
+    for ri in 0..4 {
+        let rad = 0.25 + 0.05 * (ri as f32);
+        let mut rpts: Vec<Vec3> = Vec::with_capacity(16);
+        for k in 0..16 {
+            let y = 1.0 - 2.0 * ((k as f32) + 0.5) / 16.0;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = (k as f32) * 2.3999632;
+            let jitter = 0.8 + 0.4 * rng.next_f32();
+            rpts.push(Vec3::new(r * theta.cos() * rad * jitter, y * rad * jitter, r * theta.sin() * rad * jitter));
+        }
+        rocks.push(ConvexHull::from_points(&rpts));
+    }
+
     let densities = [0.5_f32, 1.0, 1.5, 3.0];
     let grid_n: usize = 20;
     let layers: usize = 10;
@@ -256,12 +272,18 @@ pub fn build_buoyancy(workers: usize) -> PhysicsWorld {
                 let bid = w.create_body(bd);
                 let mut mat = Material::DEFAULT;
                 mat.density = densities[idx % 4];
-                let geo = if idx % 3 == 0 {
-                    ShapeGeometry::Sphere { radius: 0.35 }
-                } else if idx % 3 == 1 {
-                    ShapeGeometry::Box { half: Vec3::new(0.35, 0.25, 0.3) }
+                let scale = rng.range_f32(0.25, 0.5);
+                let kind = idx % 5;
+                let geo = if kind == 0 {
+                    ShapeGeometry::Sphere { radius: scale }
+                } else if kind == 1 {
+                    ShapeGeometry::Capsule { half_height: scale, radius: 0.5 * scale }
+                } else if kind == 2 {
+                    ShapeGeometry::Box { half: Vec3::new(1.5 * scale, 0.5 * scale, scale) }
+                } else if kind == 3 {
+                    ShapeGeometry::Cylinder { half_height: 0.25, radius: 0.5 }
                 } else {
-                    ShapeGeometry::Capsule { half_height: 0.25, radius: 0.25 }
+                    ShapeGeometry::ConvexHull(rocks[idx % 4].clone())
                 };
                 let mut sd = ShapeDef::new(geo);
                 sd.material = mat;
@@ -279,18 +301,17 @@ pub fn build_convex_pile(workers: usize) -> PhysicsWorld {
     let ground = w.create_body(BodyDef::static_body(Vec3::new(0.0, -1.0, 0.0)));
     w.attach_shape(ground, ShapeDef::new(ShapeGeometry::Box { half: Vec3::new(250.0, 1.0, 250.0) }));
 
-    // 12-vertex icosahedron-like convex hull matching Box3D's complex hull scale (amplitude=2.0).
+    // 32-point convex hull matching Box3D's 32-point b3CreateComplexHull(amplitude=2.0).
     let amp: f32 = 2.0;
-    let phi: f32 = 1.618034;
-    let s = amp / (1.0 + phi * phi).sqrt();
-    let pts = vec![
-        Vec3::new(-s,  phi * s, 0.0), Vec3::new( s,  phi * s, 0.0),
-        Vec3::new(-s, -phi * s, 0.0), Vec3::new( s, -phi * s, 0.0),
-        Vec3::new(0.0, -s,  phi * s), Vec3::new(0.0,  s,  phi * s),
-        Vec3::new(0.0, -s, -phi * s), Vec3::new(0.0,  s, -phi * s),
-        Vec3::new( phi * s, 0.0, -s), Vec3::new( phi * s, 0.0,  s),
-        Vec3::new(-phi * s, 0.0, -s), Vec3::new(-phi * s, 0.0,  s),
-    ];
+    let mut rng_h = Rng::new(777);
+    let mut pts: Vec<Vec3> = Vec::with_capacity(32);
+    for k in 0..32 {
+        let y = 1.0 - 2.0 * ((k as f32) + 0.5) / 32.0;
+        let r = (1.0 - y * y).max(0.0).sqrt();
+        let theta = (k as f32) * 2.3999632;
+        let rad = amp * (0.75 + 0.25 * rng_h.next_f32());
+        pts.push(Vec3::new(r * theta.cos() * rad, y * rad, r * theta.sin() * rad));
+    }
     let hull = ConvexHull::from_points(&pts);
     let scatter = 2.0 * amp;
 
@@ -363,9 +384,13 @@ pub fn run_benchmark_opts(name: &str, workers: usize, repeats: usize, show_profi
             };
             w.step(dt); // warm-up step matching Box3D benchmark harness
             let t0 = std::time::monotonic_ns();
-            for _s in 0..steps {
+            for step_i in 0..steps {
                 if name == "buoyancy" {
-                    w.apply_buoyancy_plane(4.5, 1.0, 0.8, 0.5);
+                    let time = (step_i as f32) / 60.0;
+                    let tilt_x = 0.04 * (0.5 * time).sin();
+                    let tilt_z = 0.03 * (0.37 * time + 1.0).sin();
+                    let normal = Vec3::new(-tilt_x, 1.0, -tilt_z).normalize();
+                    w.apply_buoyancy_tilted_plane(normal, 5.0, 2.0, 4.0, 4.0);
                 }
                 w.step(dt);
             }
@@ -414,8 +439,24 @@ pub fn run_physics_verify() -> bool {
     println!("  stack_10:      top_y={:.4} (expected ~9.50) slept={} [{}]", top_y, stack_slept, if stack_ok { "PASS" } else { "FAIL" });
     if !stack_ok { ok = false; }
 
-    // 2. Bit-exact 1T == 6T determinism across core scenes!
-    let scenes = ["large_pyramid", "many_pyramids", "joint_grid", "sleep", "mesh_drop", "buoyancy"];
+    // 1b. mesh_drop zero-tunneling validation (all 10,000 boxes remain above terrain floor y > -1.0)
+    {
+        let mut wm = build_mesh_drop(6);
+        for _ in 0..170 { wm.step(dt); }
+        let mut below: usize = 0;
+        let mut min_y: f32 = 1.0e9;
+        for bi in 1..wm.bodies.len() {
+            let y = wm.bodies[bi].pos.y;
+            if y < min_y { min_y = y; }
+            if y < -1.0 { below += 1; }
+        }
+        let mesh_ok = below == 0;
+        println!("  mesh_drop_int: min_y={:.4} below_terrain={} [{}]", min_y, below, if mesh_ok { "PASS" } else { "FAIL" });
+        if !mesh_ok { ok = false; }
+    }
+
+    // 2. Bit-exact 1T == 6T determinism across ALL 7 benchmark scenes!
+    let scenes = ["large_pyramid", "many_pyramids", "joint_grid", "sleep", "mesh_drop", "buoyancy", "convex_pile"];
     for i in 0..scenes.len() {
         let r1 = run_benchmark_opts(scenes[i], 1, 1, false);
         let r6 = run_benchmark_opts(scenes[i], 6, 1, false);

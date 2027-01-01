@@ -393,6 +393,7 @@ impl PairMap {
 #[derive(Clone, Debug)]
 struct SharedNarrowBuf {
     poses: Vec<Transform>,
+    body_spec: Vec<f32>,
     aabbs: Vec<Aabb>,
     metas: Vec<FastShapeMeta>,
     active: Vec<u32>,
@@ -466,7 +467,7 @@ fn run_narrow_range(
                             PrimGeo::Sphere(r) => ShapeGeometry::Sphere { radius: r },
                             PrimGeo::Capsule(hh, r) => ShapeGeometry::Capsule { half_height: hh, radius: r },
                         };
-                        let m = collide_trimesh_convex(msh, mesh_xf, &g, xf_b, spec);
+                        let m = collide_trimesh_convex(msh, mesh_xf, &g, xf_b, buf.body_spec[bb]);
                         if m.count > 0 { hits.push((ci as u32, m)); }
                         continue;
                     }
@@ -477,7 +478,7 @@ fn run_narrow_range(
                             PrimGeo::Sphere(r) => ShapeGeometry::Sphere { radius: r },
                             PrimGeo::Capsule(hh, r) => ShapeGeometry::Capsule { half_height: hh, radius: r },
                         };
-                        let m = collide_trimesh_convex(msh, mesh_xf, &g, xf_a, spec);
+                        let m = collide_trimesh_convex(msh, mesh_xf, &g, xf_a, buf.body_spec[ba]);
                         if m.count > 0 { hits.push((ci as u32, m.flip())); }
                         continue;
                     }
@@ -684,7 +685,7 @@ impl PhysicsWorld {
             sph_slots: std::sync::Arc::new(Vec::new()),
             topology_dirty: true,
             shared_narrow: std::sync::Arc::new(SharedNarrowBuf {
-                poses: Vec::new(), aabbs: Vec::new(), metas: Vec::new(), active: Vec::new(),
+                poses: Vec::new(), body_spec: Vec::new(), aabbs: Vec::new(), metas: Vec::new(), active: Vec::new(),
             }),
             step_count: 0,
             last_contact_count: 0,
@@ -1260,6 +1261,44 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn apply_buoyancy_tilted_plane(&mut self, plane_normal: Vec3, surface_y: f32, fluid_density: f32, linear_drag: f32, angular_drag: f32) {
+        let g = -self.config.gravity.y;
+        let n = plane_normal.normalize();
+        let plane_d = n.y * surface_y;
+        for i in 0..self.bodies.len() {
+            if !self.bodies[i].alive || self.bodies[i].body_type != BodyType::Dynamic || !self.bodies[i].awake { continue; }
+            let xf = Transform::new(self.bodies[i].pos, self.bodies[i].rot);
+            let mut total_force = Vec3::ZERO;
+            let mut total_torque = Vec3::ZERO;
+            for k in 0..self.bodies[i].shapes.len() {
+                let s_idx = self.bodies[i].shapes[k];
+                if !self.shapes[s_idx].alive || self.shapes[s_idx].is_sensor { continue; }
+                let sxf = xf.mul(self.shapes[s_idx].local_transform);
+                let aabb = self.shapes[s_idx].geometry.compute_aabb(sxf);
+                let center = aabb.min.add(aabb.max).mul(0.5);
+                let half = aabb.max.sub(aabb.min).mul(0.5);
+                let r_n = half.x * n.x.abs() + half.y * n.y.abs() + half.z * n.z.abs();
+                let dist = center.dot(n) - plane_d;
+                if dist >= r_n { continue; }
+                let h = (2.0 * r_n).max(1.0e-4);
+                let sub_frac = ((r_n - dist) / h).clamp(0.0, 1.0);
+                let vol = self.shapes[s_idx].geometry.compute_mass(1.0).mass;
+                let displaced_mass = fluid_density * vol * sub_frac;
+                let buoy_f = n.mul(displaced_mass * g);
+                let v = self.bodies[i].vel;
+                let drag_f = v.mul(-linear_drag * displaced_mass);
+                let net_f = buoy_f.add(drag_f);
+                total_force = total_force.add(net_f);
+                let r = sxf.pos.sub(self.bodies[i].pos);
+                total_torque = total_torque.add(r.cross(net_f));
+                let ang_drag = self.bodies[i].ang_vel.mul(-angular_drag * displaced_mass * 0.25);
+                total_torque = total_torque.add(ang_drag);
+            }
+            self.bodies[i].force = self.bodies[i].force.add(total_force);
+            self.bodies[i].torque = self.bodies[i].torque.add(total_torque);
+        }
+    }
+
     pub fn apply_buoyancy_plane(&mut self, surface_y: f32, fluid_density: f32, linear_drag: f32, angular_drag: f32) {
         let g = -self.config.gravity.y;
         for i in 0..self.bodies.len() {
@@ -1744,6 +1783,12 @@ impl PhysicsWorld {
                     let (hm, nax) = collide_hull_hull_cached(ha, xf_a, hb, xf_b, spec, c_vec[ci].cached_axis);
                     c_vec[ci].cached_axis = nax;
                     hm
+                } else if let ShapeGeometry::TriangleMesh(ref msh) = &self.shapes[sa].geometry {
+                    let tspec = spec.max(((self.bodies[bb].vel.length() + 0.25 * self.bodies[bb].ang_vel.length()) * dt).min(0.45));
+                    collide_trimesh_convex(msh, xf_a, &self.shapes[sb].geometry, xf_b, tspec)
+                } else if let ShapeGeometry::TriangleMesh(ref msh) = &self.shapes[sb].geometry {
+                    let tspec = spec.max(((self.bodies[ba].vel.length() + 0.25 * self.bodies[ba].ang_vel.length()) * dt).min(0.45));
+                    collide_trimesh_convex(msh, xf_b, &self.shapes[sa].geometry, xf_a, tspec).flip()
                 } else {
                     collide_shapes(&self.shapes[sa].geometry, xf_a, &self.shapes[sb].geometry, xf_b, spec)
                 };
@@ -1793,23 +1838,34 @@ impl PhysicsWorld {
                     }
                 }
             }
-            if ac_n > 0 {
-                let c0 = self.active_contacts[0] as usize;
-                let sa0 = self.contact_meta[c0].shape_a as usize;
-                let sb0 = self.contact_meta[c0].shape_b as usize;
-                if let ShapeGeometry::ConvexHull(ref href) = self.shapes[sa0].geometry {
-                    has_shared_hull = true;
-                    let sig = ((href.vertices.len() as u64) << 32) ^ (href.faces.len() as u64) ^ (href.vertices[0].x.to_bits() as u64);
-                    if self.cached_hull_sig != sig || self.cached_hull_arc.is_none() {
-                        self.cached_hull_arc = Some(std::sync::Arc::new(href.clone()));
-                        self.cached_hull_sig = sig;
+            {
+                let mut found_sig: u64 = 0;
+                let mut first_hull_si: i32 = -1;
+                let mut uniform = true;
+                for si in 0..ns {
+                    if !self.shapes[si].alive || (si as i32) == mesh_shape_idx { continue; }
+                    if self.shared_narrow.metas[si].prim.is_some() { continue; }
+                    if let ShapeGeometry::ConvexHull(ref href) = self.shapes[si].geometry {
+                        let sig = ((href.vertices.len() as u64) << 32) ^ (href.faces.len() as u64) ^ (href.vertices[0].x.to_bits() as u64) ^ ((href.vertices[0].y.to_bits() as u64) << 1);
+                        if first_hull_si < 0 {
+                            first_hull_si = si as i32;
+                            found_sig = sig;
+                        } else if sig != found_sig {
+                            uniform = false;
+                            break;
+                        }
+                    } else {
+                        uniform = false;
+                        break;
                     }
-                } else if let ShapeGeometry::ConvexHull(ref href) = self.shapes[sb0].geometry {
+                }
+                if uniform && first_hull_si >= 0 {
                     has_shared_hull = true;
-                    let sig = ((href.vertices.len() as u64) << 32) ^ (href.faces.len() as u64) ^ (href.vertices[0].x.to_bits() as u64);
-                    if self.cached_hull_sig != sig || self.cached_hull_arc.is_none() {
-                        self.cached_hull_arc = Some(std::sync::Arc::new(href.clone()));
-                        self.cached_hull_sig = sig;
+                    if self.cached_hull_sig != found_sig || self.cached_hull_arc.is_none() {
+                        if let ShapeGeometry::ConvexHull(ref href) = self.shapes[first_hull_si as usize].geometry {
+                            self.cached_hull_arc = Some(std::sync::Arc::new(href.clone()));
+                            self.cached_hull_sig = found_sig;
+                        }
                     }
                 }
             }
@@ -1817,7 +1873,11 @@ impl PhysicsWorld {
             {
                 let sn = std::sync::Arc::make_mut(&mut self.shared_narrow);
                 sn.poses.clear();
-                for bi in 0..nb { sn.poses.push(Transform::new(self.bodies[bi].pos, self.bodies[bi].rot)); }
+                sn.body_spec.clear();
+                for bi in 0..nb {
+                    sn.poses.push(Transform::new(self.bodies[bi].pos, self.bodies[bi].rot));
+                    sn.body_spec.push(spec.max(((self.bodies[bi].vel.length() + 0.25 * self.bodies[bi].ang_vel.length()) * dt).min(0.45)));
+                }
                 sn.aabbs.clear();
                 for si in 0..ns { sn.aabbs.push(self.shape_world_aabb[si]); }
                 sn.active.clear();
@@ -1911,7 +1971,19 @@ impl PhysicsWorld {
                     let pb = Transform::new(self.bodies[bb].pos, self.bodies[bb].rot);
                     let xf_a = if ma.is_identity_local { pa } else { pa.mul(ma.local_xf) };
                     let xf_b = if mb.is_identity_local { pb } else { pb.mul(mb.local_xf) };
-                    let m = collide_shapes(&self.shapes[sa].geometry, xf_a, &self.shapes[sb].geometry, xf_b, spec);
+                    let m = if let (ShapeGeometry::ConvexHull(ref ha), ShapeGeometry::ConvexHull(ref hb)) = (&self.shapes[sa].geometry, &self.shapes[sb].geometry) {
+                        let (hm, nax) = collide_hull_hull_cached(ha, xf_a, hb, xf_b, spec, c_vec[ci].cached_axis);
+                        c_vec[ci].cached_axis = nax;
+                        hm
+                    } else if let ShapeGeometry::TriangleMesh(ref msh) = &self.shapes[sa].geometry {
+                        let tspec = spec.max(((self.bodies[bb].vel.length() + 0.25 * self.bodies[bb].ang_vel.length()) * dt).min(0.45));
+                        collide_trimesh_convex(msh, xf_a, &self.shapes[sb].geometry, xf_b, tspec)
+                    } else if let ShapeGeometry::TriangleMesh(ref msh) = &self.shapes[sb].geometry {
+                        let tspec = spec.max(((self.bodies[ba].vel.length() + 0.25 * self.bodies[ba].ang_vel.length()) * dt).min(0.45));
+                        collide_trimesh_convex(msh, xf_b, &self.shapes[sa].geometry, xf_a, tspec).flip()
+                    } else {
+                        collide_shapes(&self.shapes[sa].geometry, xf_a, &self.shapes[sb].geometry, xf_b, spec)
+                    };
                     if m.count > 0 {
                         c_vec[ci].manifold = m;
                         if pm.is_sensor {

@@ -1337,7 +1337,7 @@ pub fn collide_trimesh_convex(mesh: &TriangleMesh, xf_m: Transform, geo_b: &Shap
 
             match geo_b {
                 ShapeGeometry::Box { half } => {
-                    // Fast triangle AABB reject before testing 8 OBB corners!
+                    // Fast triangle AABB reject before testing OBB corners
                     let tmin_x = a.x.min(b.x).min(c.x); let tmax_x = a.x.max(b.x).max(c.x);
                     if local_bb.max.x < tmin_x || local_bb.min.x > tmax_x { continue; }
                     let tmin_y = a.y.min(b.y).min(c.y); let tmax_y = a.y.max(b.y).max(c.y);
@@ -1348,20 +1348,68 @@ pub fn collide_trimesh_convex(mesh: &TriangleMesh, xf_m: Transform, geo_b: &Shap
                         + mb.c1.dot(tri_n).abs() * half.y
                         + mb.c2.dot(tri_n).abs() * half.z;
                     let center_dist = xf_rel.pos.sub(a).dot(tri_n);
-                    if center_dist > r_proj + spec || center_dist < -(r_proj + 0.5) { continue; }
+                    if center_dist > r_proj + spec || center_dist < -(r_proj + 0.4) { continue; }
 
+                    // 1. Test 8 OBB corners strictly inside triangle footprint (prevents convex-crest ghost penetrations!)
+                    let mut hit_tri = false;
                     for ci in 0..8 {
                         let p = box_corners[ci];
                         let plane_d = p.sub(a).dot(tri_n);
-                        if plane_d > spec || plane_d < -0.5 { continue; }
+                        if plane_d > spec || plane_d < -0.45 { continue; }
                         let proj = p.sub(tri_n.mul(plane_d));
                         let (cp, _) = closest_point_triangle(proj, a, b, c);
-                        if cp.distance_sq(proj) <= 0.01 {
+                        let err2 = cp.distance_sq(proj);
+                        if err2 <= 1.0e-4 {
+                            hit_tri = true;
                             avg_n = avg_n.add(tri_n);
                             m.push_point(ManifoldPoint {
                                 point: xf_m.transform_point(cp),
                                 separation: plane_d,
                                 feature_id: 0xC1000 | ((ti as u32) << 4) | (ci as u32),
+                            });
+                        } else if plane_d >= 0.0 && err2 <= spec * spec {
+                            // Above a ridge/edge: use exact positive 3D distance to edge/vertex (never false negative!)
+                            let d3 = p.distance(cp);
+                            if d3 <= spec {
+                                hit_tri = true;
+                                avg_n = avg_n.add(tri_n);
+                                m.push_point(ManifoldPoint {
+                                    point: xf_m.transform_point(cp),
+                                    separation: d3,
+                                    feature_id: 0xC1800 | ((ti as u32) << 4) | (ci as u32),
+                                });
+                            }
+                        }
+                    }
+                    // 2. Test triangle vertices & edge midpoints against OBB (catches ridge crests piercing middle of thin boxes!)
+                    if center_dist >= -0.05 && center_dist <= r_proj + spec {
+                        let tri_pts = [a, b, c, a.add(b).mul(0.5), b.add(c).mul(0.5), c.add(a).mul(0.5)];
+                        let sep_box = center_dist - r_proj;
+                        if sep_box >= -0.45 && sep_box <= spec {
+                            for vi in 0..6 {
+                                let rel = tri_pts[vi].sub(xf_rel.pos);
+                                if rel.dot(mb.c0).abs() > half.x + 1.0e-3 { continue; }
+                                if rel.dot(mb.c1).abs() > half.y + 1.0e-3 { continue; }
+                                if rel.dot(mb.c2).abs() > half.z + 1.0e-3 { continue; }
+                                avg_n = avg_n.add(tri_n);
+                                m.push_point(ManifoldPoint {
+                                    point: xf_m.transform_point(tri_pts[vi]),
+                                    separation: sep_box,
+                                    feature_id: 0xC2000 | ((ti as u32) << 3) | (vi as u32),
+                                });
+                            }
+                        }
+                    }
+                    // 3. Fallback: box center strictly over triangle footprint when box is thin and tilted
+                    if !hit_tri && center_dist >= -0.45 && center_dist <= r_proj + spec {
+                        let c_proj = xf_rel.pos.sub(tri_n.mul(center_dist));
+                        let (ccp, _) = closest_point_triangle(c_proj, a, b, c);
+                        if ccp.distance_sq(c_proj) <= 1.0e-4 {
+                            avg_n = avg_n.add(tri_n);
+                            m.push_point(ManifoldPoint {
+                                point: xf_m.transform_point(ccp),
+                                separation: center_dist - r_proj,
+                                feature_id: 0xC2800 | (ti as u32),
                             });
                         }
                     }

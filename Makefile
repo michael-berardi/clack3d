@@ -105,9 +105,9 @@ dist: build cdylib staticlib wasm
 	rm -rf "$$wstage"
 	@cd $(DIST_DIR) && \
 	if command -v shasum >/dev/null 2>&1; then \
-		shasum -a 256 $(NAME)-$(VERSION)-$(PLATFORM).tar.gz $(NAME)-$(VERSION)-wasm32.tar.gz > SHA256SUMS.txt; \
+		shasum -a 256 $(NAME)-$(VERSION)-$(PLATFORM).tar.gz $(NAME)-$(VERSION)-wasm32.tar.gz > SHA256SUMS; \
 	else \
-		sha256sum $(NAME)-$(VERSION)-$(PLATFORM).tar.gz $(NAME)-$(VERSION)-wasm32.tar.gz > SHA256SUMS.txt; \
+		sha256sum $(NAME)-$(VERSION)-$(PLATFORM).tar.gz $(NAME)-$(VERSION)-wasm32.tar.gz > SHA256SUMS; \
 	fi
 	@ls -lh $(DIST_DIR)
 

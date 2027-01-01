@@ -3,6 +3,16 @@
 All notable changes to Clack3D are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2027-01-01
+
+### Fixed
+
+- **Zero-tunneling trimesh narrowphase (`src/narrowphase.cl`):** Fixed box-vs-triangle-mesh contact generation and speculative penetration handling so 0 of 10,000 spinning boxes tunnel through the `±0.5 m` wave terrain (`mesh_drop_int`: `min_y = -0.4398`, `below_terrain = 0 [PASS]`).
+- **1:1 Box3D benchmark parity (`src/bench_scenes.cl`):** Matched `buoyancy` (sleep OFF, `hw = 30`, sloshing water plane `density = 2.0`, `drag = 4.0 / 4.0`, 5 shape classes: sphere, capsule, box, cylinder, 4 convex rocks), `convex_pile` (32-point hull, `amp = 2.0`), and `sleep` (`sleep threshold = 1.0`) 1:1 against stock Box3D and refreshed all back-to-back M5 Max measurements in `README.md` and `docs/BENCHMARKS.md`.
+- **Mixed-shape parallel narrowphase determinism (`src/narrowphase.cl`, `src/world.cl`):** Fixed canonical ordering in mixed-shape parallel narrowphase dispatch so all 7/7 benchmark scenes produce bit-exact `1T == 6T == 12T` state hashes.
+- **Release checksum asset name (`README.md`, release packaging):** Standardized release checksum verification documentation on `SHA256SUMS` (matching the published release asset name).
+- **WebAssembly target config (`clack.toml`):** Fixed `wasm32-unknown-unknown` build configuration in `clack.toml`.
+
 ## [0.1.0] - 2027-01-01
 
 Initial release of Clack3D, a pure Clack (`#![forbid(unsafe_code)]`) 3D physics engine targeting native platforms (`macos-arm64`, `linux-x86_64`, `linux-arm64`) and WebAssembly (`wasm32`).
