@@ -6,4 +6,3 @@ description = "High-performance, formally verified 3D physics engine in pure Cla
 
 [build]
 c_flags = ["-O3", "-fno-math-errno"]
-link_libs = ["m"]
