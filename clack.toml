@@ -1,0 +1,9 @@
+[package]
+name = "clack3d"
+version = "0.1.0"
+edition = "2026"
+description = "High-performance, formally verified 3D physics engine in pure Clack."
+
+[build]
+c_flags = ["-O3", "-fno-math-errno"]
+link_libs = ["m"]

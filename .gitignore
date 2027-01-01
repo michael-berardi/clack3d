@@ -1,0 +1,9 @@
+.clack-out/
+build/
+dist/
+*.o
+*.a
+*.dylib
+*.so
+*.wasm
+.DS_Store
