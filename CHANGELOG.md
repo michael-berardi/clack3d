@@ -3,6 +3,10 @@
 All notable changes to Clack3D are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2027-01-02
+
+- Rebuilt and verified on Clack 0.11.0 (native binary, C ABI static/shared libraries, and WebAssembly + JS bundle); no physics engine or CLI behavior changes.
+
 ## [0.2.0] - 2027-01-01
 
 Major performance and architecture overhaul — **1.6x–3.8x faster** than v0.1.1 across all 7 benchmark scenes while keeping `#![forbid(unsafe_code)]`, zero external runtime dependencies, and verified 7/7 bit-exact `1T == 6T == 12T` determinism.

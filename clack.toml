@@ -1,6 +1,6 @@
 [package]
 name = "clack3d"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2026"
 description = "Memory-safe (#![forbid(unsafe_code)]) 3D physics engine in pure Clack with deterministic NEON SIMD solving, C ABI, and WebAssembly."
 
